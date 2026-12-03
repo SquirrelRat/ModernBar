@@ -28,6 +28,9 @@ namespace ModernBar
         private const int PING_DOT_SIZE = 8;
         private const float SEGMENT_GAP = 12f;
         private const float LABEL_GAP = 6f;
+        private const float EDGE_MARGIN = 4f;
+        // Room needed under the bar for the XP line plus a two-row preload strip.
+        private const float BELOW_BAR_RESERVE = 46f;
 
         private TimeCache<bool> _calc;
         private TimeCache<bool> _hideCache;
@@ -151,6 +154,9 @@ namespace ModernBar
         private readonly List<PreloadChip> _preloadChips = new();
         private PreloadChip _preloadRemainder;
         private RectangleF _barBounds;
+        // Bar lives in the bottom band: the XP line, preload strip and hover cards
+        // draw above it instead of running off the bottom of the screen.
+        private bool _flip;
 
         private sealed class Segment
         {
@@ -173,13 +179,16 @@ namespace ModernBar
             Settings.ColorScheme.Values = new List<string>(Enum.GetNames(typeof(ColorSchemeList)));
             if (!Enum.TryParse(Settings.ColorScheme.Value, true, out ColorSchemeList _))
                 Settings.ColorScheme.Value = nameof(ColorSchemeList.Default);
+            Settings.Anchor.Values = new List<string>(Enum.GetNames(typeof(BarAnchor)));
+            if (!Enum.TryParse(Settings.Anchor.Value, true, out BarAnchor _))
+                Settings.Anchor.Value = nameof(BarAnchor.BelowLeftPanel);
             _calc = new TimeCache<bool>(UpdateInfo, UPDATE_INTERVAL_MS);
             _calc.ForceUpdate();
             // Cover check: 10 Hz cache so Render pays one bool read, not ~49 IsVisible walks.
             _hideCache = new TimeCache<bool>(BarCovered, 100);
             _hideCache.ForceUpdate();
             // Boss-bar dodge for the preload strip only (10 Hz). The main bar
-            // stays top — it never overlapped the roster, the strip did.
+            // stays top â€” it never overlapped the roster, the strip did.
             _rosterCache = new TimeCache<float>(RosterBottom, 100);
             _rosterCache.ForceUpdate();
             _dpsCalc = new TimeCache<bool>(SampleDps, 250);
@@ -393,7 +402,7 @@ namespace ModernBar
         {
             // Hide predicate: only panels that actually cover the bar. The inventory
             // is NOT here on purpose: it sits on the right and never covers center-top,
-            // and players run maps with it open — hiding + freezing then corrupts data.
+            // and players run maps with it open â€” hiding + freezing then corrupts data.
             try
             {
                 var ui = GameController.Game.IngameState.IngameUi;
@@ -437,7 +446,7 @@ namespace ModernBar
             // Arena/boss roster bottom edge, or 0. The container stays IsVisible
             // with an empty corpse (h~80, verified live); only a live roster
             // (h~169) counts. BarCovered's loops already hide the whole bar for
-            // fullscreen panels — this is for the strip sliding under the roster.
+            // fullscreen panels â€” this is for the strip sliding under the roster.
             try
             {
                 var roster = GameController.Game.IngameState.IngameUi.PVPTreePanel;
@@ -452,7 +461,7 @@ namespace ModernBar
         private bool MenusOpenForTimer()
         {
             // Freeze wall-clocks only when the game truly stops. A menu open mid-map
-            // still accrues XP/gold/time (minions kill, rent ticks) — freezing then
+            // still accrues XP/gold/time (minions kill, rent ticks) â€” freezing then
             // inflates XP/H on close (XP rises, clock doesn't) and zeroes DPS.
             try
             {
@@ -579,9 +588,9 @@ namespace ModernBar
         {
             // Segment hidden in town and when disabled: skip the full entity scan.
             if (!Settings.ShowDps.Value || _inTown) return false;
-            // Menus don't stop DPS either — only true pause freezes (handled below).
+            // Menus don't stop DPS either â€” only true pause freezes (handled below).
             // True pause (Esc): freeze the window. Without this the 3 s window drains
-            // while paused and DPS melts to zero. Menus deliberately don't freeze —
+            // while paused and DPS melts to zero. Menus deliberately don't freeze â€”
             // an open inventory mid-fight still decays.
             bool paused = false;
             try { paused = GameController.Game.IngameState.Data?.IsPaused == true; } catch { }
@@ -814,10 +823,15 @@ namespace ModernBar
             }
             totalW -= SEGMENT_GAP * 2;
 
-            var winW = GameController.Window.GetWindowRectangle().Width;
-            var dx = new Vector2N((winW - totalW) / 2 + Settings.DrawXOffset.Value,
-                orig.Y + Settings.DrawYOffset.Value);
             var barH = maxH + VERTICAL_PADDING * 2;
+            // Normalised once: the window rect can carry a non-zero origin, and this
+            // property walks game state on every read.
+            var win = GameController.Window.GetWindowRectangle() with { Location = Vector2.Zero };
+            var anchor = AnchorOf(Settings.Anchor.Value);
+            var (bx, by) = BarOrigin(anchor, win.Width, win.Height, totalW, barH, orig.Y);
+            // Nothing may draw under the bar when it sits in the bottom band.
+            _flip = by + barH + BELOW_BAR_RESERVE > win.Height - EDGE_MARGIN;
+            var dx = new Vector2N(bx, by);
             var bg = scheme.Background;
             bg.A = (byte)Settings.BackgroundAlpha.Value;
             _barBounds = new RectangleF(dx.X, dx.Y, totalW, barH);
@@ -938,8 +952,8 @@ namespace ModernBar
             float extra = 0f;
             if (Settings.ShowXpProgress.Value && Settings.ShowXpRate.Value && !_inTown)
             {
-                // Outside the bar, glued to its bottom edge: zero gap.
-                var trackY = dx.Y + barH;
+                // Glued to the bar edge with zero gap: below it, or above it when flipped.
+                var trackY = _flip ? dx.Y - 3f : dx.Y + barH;
                 var trackBounds = new RectangleF(dx.X + 12, trackY, totalW - 24, 3);
                 Graphics.DrawBox(trackBounds, new Color((byte)0, (byte)0, (byte)0, (byte)140), 1.5f);
                 if (_percentGot > 0.001f)
@@ -954,17 +968,48 @@ namespace ModernBar
             float stripBottom = dx.Y + barH + extra;
             if (Settings.ShowPreloads.Value && _preloadChips.Count > 0)
             {
-                // Strip ducks under a live boss roster; the main bar never moves.
-                float stripY = dx.Y + barH + extra;
-                stripY = Math.Max(stripY, _rosterCache.Value);
-                preloadExtra = DrawPreloadLine(dx.X, stripY, scheme);
-                stripBottom = stripY + preloadExtra;
+                // The strip hangs off the bar edge. Below it, it ducks under a live boss
+                // roster; above it (flipped bar), it grows upward from that same edge.
+                float edge = _flip ? dx.Y - extra : dx.Y + barH + extra;
+                if (!_flip) edge = Math.Max(edge, _rosterCache.Value);
+                preloadExtra = DrawPreloadLine(dx.X, edge, _flip, scheme);
+                stripBottom = _flip ? edge - preloadExtra : edge + preloadExtra;
             }
 
             _contentBottom = Math.Max(dx.Y + barH + extra + preloadExtra, stripBottom);
             HandleTooltips(scheme);
 
-            GameController.LeftPanel.StartDrawPoint = new Vector2(orig.X, orig.Y + barH + extra + 4 + preloadExtra);
+            if (anchor == BarAnchor.BelowLeftPanel)
+                GameController.LeftPanel.StartDrawPoint = new Vector2(orig.X, orig.Y + barH + extra + 4 + preloadExtra);
+        }
+
+        private static BarAnchor AnchorOf(string value) =>
+            Enum.TryParse(value, true, out BarAnchor a) ? a : BarAnchor.BelowLeftPanel;
+
+        private (float X, float Y) BarOrigin(BarAnchor anchor, float winW, float winH, float barW, float barH, float panelY)
+        {
+            float x, y;
+            if (anchor == BarAnchor.BelowLeftPanel)
+            {
+                // Legacy placement: centred, hanging under the game's left panel.
+                x = (winW - barW) / 2f;
+                y = panelY;
+            }
+            else
+            {
+                bool left = anchor == BarAnchor.TopLeft || anchor == BarAnchor.MiddleLeft || anchor == BarAnchor.BottomLeft;
+                bool right = anchor == BarAnchor.TopRight || anchor == BarAnchor.MiddleRight || anchor == BarAnchor.BottomRight;
+                bool top = anchor == BarAnchor.TopLeft || anchor == BarAnchor.TopCenter || anchor == BarAnchor.TopRight;
+                bool bottom = anchor == BarAnchor.BottomLeft || anchor == BarAnchor.BottomCenter || anchor == BarAnchor.BottomRight;
+                x = left ? EDGE_MARGIN : right ? winW - barW - EDGE_MARGIN : (winW - barW) / 2f;
+                y = top ? EDGE_MARGIN : bottom ? winH - barH - EDGE_MARGIN : (winH - barH) / 2f;
+            }
+            x += Settings.DrawXOffset.Value;
+            y += Settings.DrawYOffset.Value;
+            // Whatever the anchor and the nudge say, the bar stays fully on screen.
+            x = Math.Clamp(x, 0f, Math.Max(0f, winW - barW));
+            y = Math.Clamp(y, 0f, Math.Max(0f, winH - barH));
+            return (x, y);
         }
 
         private void BuildSegments(ColorScheme scheme)
@@ -1106,7 +1151,7 @@ namespace ModernBar
             if (_preloadRemainder == null) _preloadRemainder = new PreloadChip { IsRemainder = true, GroupName = "" };
         }
 
-        private float DrawPreloadLine(float x, float y, ColorScheme scheme)
+        private float DrawPreloadLine(float x, float edgeY, bool flip, ColorScheme scheme)
         {
             var lineH = Graphics.MeasureText("Ag").Y + 4;
             float avail = _barBounds.Width - HORIZONTAL_PADDING * 2;
@@ -1150,21 +1195,27 @@ namespace ModernBar
                 else { cut2 = i; break; }
             }
 
-            float row1Left = x + HORIZONTAL_PADDING + (avail - avail1) / 2;
-            float cx = row1Left + Math.Max(0, (avail1 - used1) / 2);
-            for (int i = 0; i < cut1; i++)
-            {
-                DrawPreloadChip(_preloadChips[i], cx, y, lineH, scheme);
-                cx += _preloadChips[i].WidthPx + 6;
-            }
-
             var rem = _preloadRemainder;
             rem.Groups.Clear();
             rem.Rows.Clear();
 
-            float extra = 0f;
             int hidden = totalHits - shown1 - shown2;
-            if (cut1 < n)
+            bool secondRow = cut1 < n;
+            float extra = secondRow ? 4 + lineH : 0f;
+            float totalH = lineH + 4 + extra;
+            // Row one starts at edgeY when the strip hangs below the bar, and ends at
+            // edgeY when it grows upward from a bar docked near the bottom.
+            float y0 = flip ? edgeY - totalH : edgeY;
+
+            float row1Left = x + HORIZONTAL_PADDING + (avail - avail1) / 2;
+            float cx = row1Left + Math.Max(0, (avail1 - used1) / 2);
+            for (int i = 0; i < cut1; i++)
+            {
+                DrawPreloadChip(_preloadChips[i], cx, y0, lineH, scheme);
+                cx += _preloadChips[i].WidthPx + 6;
+            }
+
+            if (secondRow)
             {
                 float remW = 0f;
                 if (hidden > 0 && !_plusWidths.TryGetValue(hidden, out remW))
@@ -1172,7 +1223,7 @@ namespace ModernBar
                     remW = 6 + Graphics.MeasureText("+" + hidden).X + 8;
                     _plusWidths[hidden] = remW;
                 }
-                float y2 = y + lineH + 4;
+                float y2 = y0 + lineH + 4;
                 float cx2 = x + HORIZONTAL_PADDING + Math.Max(0, (avail - used2 - remW) / 2);
                 for (int i = cut1; i < cut2; i++)
                 {
@@ -1183,7 +1234,6 @@ namespace ModernBar
                 if (hidden > 0) DrawPreloadRemainder(rem, cut2, n, hidden, cx2, y2, lineH, scheme);
                 else rem.Bounds = RectangleF.Empty;
                 rem.HiddenCount = hidden;
-                extra = 4 + lineH;
             }
             else
             {
@@ -1191,7 +1241,7 @@ namespace ModernBar
                 rem.Bounds = RectangleF.Empty;
                 rem.HiddenCount = 0;
             }
-            return lineH + 4 + extra;
+            return totalH;
         }
 
         private void DrawPreloadChip(PreloadChip chip, float cx, float y, float lineH, ColorScheme scheme)
@@ -1295,7 +1345,11 @@ namespace ModernBar
 
             float x = anchor.X;
             if (x + cardW > _barBounds.Right) x = _barBounds.Right - cardW;
-            float y = Math.Max(anchor.Bottom + 5, _contentBottom + 5);
+            if (x < 0) x = 0;
+            // Flipped bar: the strip sits above it, so the card opens above its chip.
+            float y = _flip
+                ? Math.Max(EDGE_MARGIN, anchor.Y - cardH - 5f)
+                : Math.Max(anchor.Bottom + 5, _contentBottom + 5);
 
             var bg = scheme.Background;
             bg.A = 235;
@@ -1372,6 +1426,7 @@ namespace ModernBar
             Settings.ShowGoldPerHour.Value = ToggleRow("Gold per hour", Settings.ShowGoldPerHour, "gph");
             Settings.ShowPing.Value = ToggleRow("Ping", Settings.ShowPing, "ping");
             UiHelpers.SectionHeader("Layout");
+            ComboRow("Anchor", Settings.Anchor, "anchor", "Where the bar sits on screen. Offsets nudge it from there.");
             SliderRow(Settings.DrawXOffset, "Draw X offset", "Moves the bar horizontally.");
             SliderRow(Settings.DrawYOffset, "Draw Y offset", "Moves the bar vertically.");
             SliderRow(Settings.PingHistoryMinutes, "Ping history (min)", "How much ping history the graph keeps.");
@@ -1760,6 +1815,29 @@ namespace ModernBar
         private static void SliderRow(RangeNode<int> node, string label, string help = null) =>
             AlignedSlider(node, label, "mb_" + label, help);
 
+        // Same grid as SliderRow: label at x=44, control at x=270.
+        private static void ComboRow(string label, ListNode node, string id, string help = null)
+        {
+            var start = ImGui.GetCursorScreenPos();
+            float lineH = ImGui.GetTextLineHeight();
+            float rowH = lineH + 8f;
+            ImGui.SetCursorScreenPos(start + new Vector2N(44f, (rowH - lineH) * 0.5f));
+            ImGui.TextColored(UiHelpers.Muted, label);
+            if (help != null)
+            {
+                ImGui.SetCursorScreenPos(start + new Vector2N(44f + ImGui.CalcTextSize(label).X + 8f, (rowH - lineH) * 0.5f));
+                UiHelpers.HelpMarker(help);
+            }
+            int cur = node.Values.IndexOf(node.Value);
+            if (cur < 0) cur = 0;
+            ImGui.SetCursorScreenPos(start + new Vector2N(270f, 0f));
+            ImGui.SetNextItemWidth(200f);
+            var items = node.Values.ToArray();
+            if (ImGui.Combo("##mb_" + id, ref cur, items, items.Length))
+                node.Value = items[cur];
+            ImGui.SetCursorScreenPos(new Vector2N(start.X, start.Y + rowH));
+        }
+
         private static void ColorRow(string label, ColorNode node, string help = null)
         {
             var start = ImGui.GetCursorScreenPos();
@@ -1859,7 +1937,11 @@ namespace ModernBar
                 h += s.Y + 2;
             }
             w += 30;
-            var pos = new Vector2N(anchor.X + (anchor.Width - w) / 2, Math.Max(anchor.Y + anchor.Height + 5, _contentBottom + 5));
+            float cardH = h + 8;
+            float cardY = _flip
+                ? Math.Max(EDGE_MARGIN, anchor.Y - cardH - 5f)
+                : Math.Max(anchor.Y + anchor.Height + 5, _contentBottom + 5);
+            var pos = new Vector2N(anchor.X + (anchor.Width - w) / 2, cardY);
             var bg = scheme.Background;
             bg.A = 235;
             Graphics.DrawBox(new RectangleF(pos.X, pos.Y, w, h + 8), bg, CORNER_RADIUS * 0.6f);
@@ -1909,7 +1991,9 @@ namespace ModernBar
             float cardH = 5 + rowH + 4 + rowH * 2 + 8 + graphH + 4 + rowH + 5;
 
             float x = anchor.X + (anchor.Width - cardW) / 2;
-            float y = Math.Max(anchor.Bottom + 5, _contentBottom + 5);
+            float y = _flip
+                ? Math.Max(EDGE_MARGIN, anchor.Y - cardH - 5f)
+                : Math.Max(anchor.Bottom + 5, _contentBottom + 5);
             var bg = scheme.Background;
             bg.A = 235;
             Graphics.DrawBox(new RectangleF(x, y, cardW, cardH), bg, CORNER_RADIUS * 0.6f);

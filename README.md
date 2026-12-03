@@ -28,7 +28,10 @@ display-name warnings.
 
 ## Settings
 
-The Info Bar tab controls which segments appear and where the bar sits. Preloads manages the pattern file and
+The Info Bar tab controls which segments appear and where the bar sits. Anchor
+picks a screen position the bar pins to (any corner, edge or the centre, plus
+the default under the game's left panel), and the X/Y offsets nudge it from
+there. Preloads manages the pattern file and
 shows duplicate display names in matching colors. Themes holds the palette
 and alpha values.
 
@@ -40,4 +43,4 @@ and alpha values.
 
 ## Version
 
-v1.0. See `CHANGELOG.md`.
+v1.1. See `CHANGELOG.md`.

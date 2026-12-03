@@ -21,16 +21,37 @@ namespace ModernBar
         Custom
     }
 
+    public enum BarAnchor
+    {
+        BelowLeftPanel,
+        TopLeft,
+        TopCenter,
+        TopRight,
+        MiddleLeft,
+        Center,
+        MiddleRight,
+        BottomLeft,
+        BottomCenter,
+        BottomRight
+    }
+
     public class ModernBarSettings : ISettings
     {
         [Menu("Enable", "Master switch for ModernBar.")]
         public ToggleNode Enable { get; set; } = new ToggleNode(true);
 
-        [Menu("Draw X Offset", "Shifts the bar left or right.")]
-        public RangeNode<int> DrawXOffset { get; set; } = new RangeNode<int>(0, -150, 150);
+        [Menu("Anchor", "Where the bar sits: under the game's left panel (default), or pinned to a screen corner, edge or the centre. Offsets nudge it from there.")]
+        public ListNode Anchor { get; set; } = new ListNode
+        {
+            Value = nameof(BarAnchor.BelowLeftPanel),
+            Values = new List<string>(Enum.GetNames(typeof(BarAnchor)))
+        };
 
-        [Menu("Draw Y Offset", "Pushes the bar down (dodge boss/minion UI). Adds to auto-dodge.")]
-        public RangeNode<int> DrawYOffset { get; set; } = new RangeNode<int>(0, -50, 300);
+        [Menu("Draw X Offset", "Nudges the bar left or right from its anchor.")]
+        public RangeNode<int> DrawXOffset { get; set; } = new RangeNode<int>(0, -500, 500);
+
+        [Menu("Draw Y Offset", "Nudges the bar up or down from its anchor.")]
+        public RangeNode<int> DrawYOffset { get; set; } = new RangeNode<int>(0, -500, 500);
 
         [Menu("Background Alpha", "Opacity of the bar background (0-255). High values cover the icons behind the bar.")]
         public RangeNode<int> BackgroundAlpha { get; set; } = new RangeNode<int>(200, 0, 255);
